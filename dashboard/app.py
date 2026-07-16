@@ -1254,9 +1254,71 @@ def render_sidebar() -> str:
 # MAIN
 # ============================================================================
 
+def check_data_files() -> bool:
+    """Check if required data files exist, show upload UI if missing"""
+    required_files = {
+        "cleaned_data.csv": "data/processed/cleaned_data.csv",
+        "customer_rfm.csv": "data/processed/customer_rfm.csv",
+        "customer_segments.csv": "data/processed/customer_segments.csv",
+        "inventory_status.csv": "data/processed/inventory_status.csv"
+    }
+    
+    missing_files = [name for name, path in required_files.items() if not Path(PROJECT_ROOT / path).exists()]
+    
+    if missing_files:
+        st.markdown("""
+        <div class="dashboard-header">
+            <div class="header-content">
+                <div class="header-left">
+                    <h1>📁 Data Setup Required</h1>
+                    <div class="subtitle">Please upload the required data files to continue</div>
+                </div>
+            </div>
+        </div>
+        """, unsafe_allow_html=True)
+        
+        st.markdown('<div class="custom-card">', unsafe_allow_html=True)
+        st.markdown("### Missing Data Files")
+        st.markdown("The following files are required for the dashboard to function:")
+        for file in missing_files:
+            st.markdown(f"- **{file}**")
+        st.markdown('</div>', unsafe_allow_html=True)
+        
+        st.markdown('<div class="custom-card">', unsafe_allow_html=True)
+        st.markdown("### Upload Data Files")
+        st.markdown("Upload your processed CSV files below:")
+        
+        uploaded_files = {}
+        for file_name in missing_files:
+            uploaded_file = st.file_uploader(f"Upload {file_name}", type=["csv"], key=f"upload_{file_name}")
+            if uploaded_file:
+                # Save uploaded file to data directory
+                file_path = PROJECT_ROOT / required_files[file_name]
+                file_path.parent.mkdir(parents=True, exist_ok=True)
+                with open(file_path, "wb") as f:
+                    f.write(uploaded_file.getbuffer())
+                uploaded_files[file_name] = True
+                st.success(f"✓ {file_name} uploaded successfully")
+        
+        st.markdown('</div>', unsafe_allow_html=True)
+        
+        if uploaded_files:
+            st.info("🔄 Please refresh the page to load the uploaded data.")
+            if st.button("Refresh Page"):
+                st.rerun()
+        
+        return False
+    
+    return True
+
+
 def main() -> None:
     # Load theme-aware CSS
     load_css()
+    
+    # Check for required data files
+    if not check_data_files():
+        return
 
     # Render sidebar and get selected page
     page = render_sidebar()
