@@ -47,9 +47,9 @@ data/raw/*.xlsx
 data/processed/cleaned_data.csv
 
 # Models (optional - comment out if you want to track models)
-models/*.pkl
-models/*.joblib
-models/*.h5
+# models/*.pkl
+# models/*.joblib
+# models/*.h5
 
 # MLflow
 mlruns/

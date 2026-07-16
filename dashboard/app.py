@@ -1255,7 +1255,7 @@ def render_sidebar() -> str:
 # ============================================================================
 
 def check_data_files() -> bool:
-    """Check if required data files exist, show upload UI if missing"""
+    """Check if required data and model files exist, show upload UI if missing"""
     required_files = {
         "cleaned_data.csv": "data/processed/cleaned_data.csv",
         "customer_rfm.csv": "data/processed/customer_rfm.csv",
@@ -1263,49 +1263,74 @@ def check_data_files() -> bool:
         "inventory_status.csv": "data/processed/inventory_status.csv"
     }
     
-    missing_files = [name for name, path in required_files.items() if not Path(PROJECT_ROOT / path).exists()]
+    required_models = {
+        "churn_model.pkl": "models/churn_model.pkl",
+        "prophet_model.pkl": "models/prophet_model.pkl",
+        "kmeans_model.pkl": "models/kmeans_model.pkl"
+    }
     
-    if missing_files:
+    missing_data = [name for name, path in required_files.items() if not Path(PROJECT_ROOT / path).exists()]
+    missing_models = [name for name, path in required_models.items() if not Path(PROJECT_ROOT / path).exists()]
+    
+    if missing_data or missing_models:
         st.markdown("""
         <div class="dashboard-header">
             <div class="header-content">
                 <div class="header-left">
                     <h1>📁 Data Setup Required</h1>
-                    <div class="subtitle">Please upload the required data files to continue</div>
+                    <div class="subtitle">Please upload the required files to continue</div>
                 </div>
             </div>
         </div>
         """, unsafe_allow_html=True)
         
-        st.markdown('<div class="custom-card">', unsafe_allow_html=True)
-        st.markdown("### Missing Data Files")
-        st.markdown("The following files are required for the dashboard to function:")
-        for file in missing_files:
-            st.markdown(f"- **{file}**")
-        st.markdown('</div>', unsafe_allow_html=True)
+        if missing_data:
+            st.markdown('<div class="custom-card">', unsafe_allow_html=True)
+            st.markdown("### Missing Data Files")
+            st.markdown("The following data files are required:")
+            for file in missing_data:
+                st.markdown(f"- **{file}**")
+            st.markdown('</div>', unsafe_allow_html=True)
+            
+            st.markdown('<div class="custom-card">', unsafe_allow_html=True)
+            st.markdown("### Upload Data Files")
+            
+            for file_name in missing_data:
+                uploaded_file = st.file_uploader(f"Upload {file_name}", type=["csv"], key=f"upload_{file_name}")
+                if uploaded_file:
+                    file_path = PROJECT_ROOT / required_files[file_name]
+                    file_path.parent.mkdir(parents=True, exist_ok=True)
+                    with open(file_path, "wb") as f:
+                        f.write(uploaded_file.getbuffer())
+                    st.success(f"✓ {file_name} uploaded successfully")
+            
+            st.markdown('</div>', unsafe_allow_html=True)
         
-        st.markdown('<div class="custom-card">', unsafe_allow_html=True)
-        st.markdown("### Upload Data Files")
-        st.markdown("Upload your processed CSV files below:")
+        if missing_models:
+            st.markdown('<div class="custom-card">', unsafe_allow_html=True)
+            st.markdown("### Missing Model Files")
+            st.markdown("The following model files are required:")
+            for file in missing_models:
+                st.markdown(f"- **{file}**")
+            st.markdown('</div>', unsafe_allow_html=True)
+            
+            st.markdown('<div class="custom-card">', unsafe_allow_html=True)
+            st.markdown("### Upload Model Files")
+            
+            for file_name in missing_models:
+                uploaded_file = st.file_uploader(f"Upload {file_name}", type=["pkl"], key=f"upload_{file_name}")
+                if uploaded_file:
+                    file_path = PROJECT_ROOT / required_models[file_name]
+                    file_path.parent.mkdir(parents=True, exist_ok=True)
+                    with open(file_path, "wb") as f:
+                        f.write(uploaded_file.getbuffer())
+                    st.success(f"✓ {file_name} uploaded successfully")
+            
+            st.markdown('</div>', unsafe_allow_html=True)
         
-        uploaded_files = {}
-        for file_name in missing_files:
-            uploaded_file = st.file_uploader(f"Upload {file_name}", type=["csv"], key=f"upload_{file_name}")
-            if uploaded_file:
-                # Save uploaded file to data directory
-                file_path = PROJECT_ROOT / required_files[file_name]
-                file_path.parent.mkdir(parents=True, exist_ok=True)
-                with open(file_path, "wb") as f:
-                    f.write(uploaded_file.getbuffer())
-                uploaded_files[file_name] = True
-                st.success(f"✓ {file_name} uploaded successfully")
-        
-        st.markdown('</div>', unsafe_allow_html=True)
-        
-        if uploaded_files:
-            st.info("🔄 Please refresh the page to load the uploaded data.")
-            if st.button("Refresh Page"):
-                st.rerun()
+        st.info("🔄 Please refresh the page after uploading all files.")
+        if st.button("Refresh Page"):
+            st.rerun()
         
         return False
     
