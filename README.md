@@ -279,7 +279,7 @@ The application is designed to support deployment using:
 - FastAPI-compatible hosting
 - PostgreSQL
 
-**Live Demo:** *(Add your deployment URL after deployment.)*
+**Live Demo:** *https://neuralretail-platform.streamlit.app*
 
 ---
 
