@@ -1256,12 +1256,19 @@ def render_sidebar() -> str:
 
 def check_data_files() -> bool:
     """Check if required data and model files exist, show upload UI if missing"""
+    # Check if either full or sample dataset exists
+    has_full_data = (PROJECT_ROOT / "data/processed/cleaned_data.csv").exists()
+    has_sample_data = (PROJECT_ROOT / "data/processed/cleaned_data_sample.csv").exists()
+    
     required_files = {
-        "cleaned_data.csv": "data/processed/cleaned_data.csv",
         "customer_rfm.csv": "data/processed/customer_rfm.csv",
         "customer_segments.csv": "data/processed/customer_segments.csv",
         "inventory_status.csv": "data/processed/inventory_status.csv"
     }
+    
+    # Only require cleaned_data if neither full nor sample exists
+    if not has_full_data and not has_sample_data:
+        required_files["cleaned_data.csv (or sample)"] = "data/processed/cleaned_data.csv"
     
     required_models = {
         "churn_model.pkl": "models/churn_model.pkl",
@@ -1296,13 +1303,34 @@ def check_data_files() -> bool:
             st.markdown("### Upload Data Files")
             
             for file_name in missing_data:
-                uploaded_file = st.file_uploader(f"Upload {file_name}", type=["csv"], key=f"upload_{file_name}")
-                if uploaded_file:
-                    file_path = PROJECT_ROOT / required_files[file_name]
-                    file_path.parent.mkdir(parents=True, exist_ok=True)
-                    with open(file_path, "wb") as f:
-                        f.write(uploaded_file.getbuffer())
-                    st.success(f"✓ {file_name} uploaded successfully")
+                # Handle both full and sample upload options
+                if "cleaned_data" in file_name:
+                    st.markdown("**Upload either the full dataset (100MB) or sample (37MB):**")
+                    col1, col2 = st.columns(2)
+                    with col1:
+                        full_file = st.file_uploader("Upload full cleaned_data.csv", type=["csv"], key="upload_full")
+                        if full_file:
+                            file_path = PROJECT_ROOT / "data/processed/cleaned_data.csv"
+                            file_path.parent.mkdir(parents=True, exist_ok=True)
+                            with open(file_path, "wb") as f:
+                                f.write(full_file.getbuffer())
+                            st.success("✓ Full dataset uploaded successfully")
+                    with col2:
+                        sample_file = st.file_uploader("Upload cleaned_data_sample.csv", type=["csv"], key="upload_sample")
+                        if sample_file:
+                            file_path = PROJECT_ROOT / "data/processed/cleaned_data_sample.csv"
+                            file_path.parent.mkdir(parents=True, exist_ok=True)
+                            with open(file_path, "wb") as f:
+                                f.write(sample_file.getbuffer())
+                            st.success("✓ Sample dataset uploaded successfully")
+                else:
+                    uploaded_file = st.file_uploader(f"Upload {file_name}", type=["csv"], key=f"upload_{file_name}")
+                    if uploaded_file:
+                        file_path = PROJECT_ROOT / required_files[file_name]
+                        file_path.parent.mkdir(parents=True, exist_ok=True)
+                        with open(file_path, "wb") as f:
+                            f.write(uploaded_file.getbuffer())
+                        st.success(f"✓ {file_name} uploaded successfully")
             
             st.markdown('</div>', unsafe_allow_html=True)
         

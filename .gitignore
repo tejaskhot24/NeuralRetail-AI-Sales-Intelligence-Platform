@@ -45,6 +45,7 @@ data/*.xlsx
 data/*.parquet
 data/raw/*.xlsx
 data/processed/cleaned_data.csv
+# data/processed/cleaned_data_sample.csv  # Include sample for mobile compatibility
 
 # Models (optional - comment out if you want to track models)
 # models/*.pkl

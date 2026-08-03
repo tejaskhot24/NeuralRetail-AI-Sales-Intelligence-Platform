@@ -32,7 +32,14 @@ def load_processed_csv(filename: str) -> pd.DataFrame:
 
 
 def load_cleaned_data() -> pd.DataFrame:
-    cleaned_df = load_processed_csv("cleaned_data.csv")
+    # Try to load full dataset first, fall back to sample
+    try:
+        cleaned_df = load_processed_csv("cleaned_data.csv")
+    except FileNotFoundError:
+        try:
+            cleaned_df = load_processed_csv("cleaned_data_sample.csv")
+        except FileNotFoundError:
+            raise FileNotFoundError("Neither cleaned_data.csv nor cleaned_data_sample.csv found in data/processed/")
     cleaned_df["InvoiceDate"] = pd.to_datetime(cleaned_df["InvoiceDate"])
     return cleaned_df
 
