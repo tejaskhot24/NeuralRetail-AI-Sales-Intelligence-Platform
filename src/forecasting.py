@@ -14,11 +14,13 @@ from sklearn.preprocessing import OneHotEncoder, StandardScaler
 from sklearn.compose import ColumnTransformer
 
 
+# orders/customers/units are same-week aggregates, unknowable at forecast
+# time, so they are deliberately excluded from the feature set.
 FEATURE_COLUMNS = [
     "lag_1", "lag_2", "lag_4", "lag_52", "rolling_mean_4", "rolling_mean_8",
     "rolling_std_4", "expanding_mean", "wow_growth", "week", "month",
     "week_of_year", "is_holiday_week", "is_christmas", "is_black_friday",
-    "days_to_next_holiday", "orders", "customers", "units",
+    "days_to_next_holiday",
 ]
 TARGET_COLUMN = "y"
 GROUP_COLUMNS = ["period", "series"]
@@ -230,24 +232,36 @@ def prophet_holidays(start_year: int, end_year: int):
 
 
 def rolling_origin_predictions(featured: pd.DataFrame, model_name: str, model, test_weeks: int = 12, n_splits: int = 3, min_train: int = 30) -> pd.DataFrame:
-    """Expanding-window rolling-origin CV: refit per fold, predict next test_weeks."""
+    """Expanding-window rolling-origin CV with *recursive* multi-step prediction.
+
+    For each fold the model is trained on the train window, then forecasts the
+    test window one week at a time, feeding each prediction back as the next
+    lag — exactly how the model behaves in production. This avoids the
+    leakage that batch-predicting precomputed lag features would cause.
+    """
     from sklearn.base import clone
     rows = []
     splitter = TimeSeriesSplit(n_splits=n_splits, test_size=test_weeks, gap=1)
     for series, group in featured.groupby("series", sort=False):
         group = group.sort_values("period").reset_index(drop=True)
-        usable = group.reset_index(drop=True)
-        if len(usable) < min_train + test_weeks:
+        if len(group) < min_train + test_weeks:
             continue
-        for fold, (train_idx, test_idx) in enumerate(splitter.split(usable)):
-            train, test = usable.iloc[train_idx], usable.iloc[test_idx]
+        for fold, (train_idx, test_idx) in enumerate(splitter.split(group)):
+            train, test = group.iloc[train_idx].copy(), group.iloc[test_idx]
             if len(train) < min_train:
                 continue
             estimator = clone(model)
             estimator.fit(train[FEATURE_COLUMNS], train[TARGET_COLUMN])
-            pred = np.maximum(estimator.predict(test[FEATURE_COLUMNS]), 0)
-            for row, p in zip(test.itertuples(index=False), pred):
-                rows.append({"period": row.period, "series": series, "actual": row.y, "prediction": p, "model": model_name, "fold": fold})
+            rolling = train.copy()
+            for row in test.itertuples(index=False):
+                feats = _feature_row(rolling, row.period)
+                pred = float(estimator.predict(feats.reindex(FEATURE_COLUMNS).to_frame().T)[0])
+                pred = max(pred, 0.0)
+                rows.append({"period": row.period, "series": series, "actual": row.y, "prediction": pred, "model": model_name, "fold": fold})
+                rolling = pd.concat([rolling, pd.DataFrame([{
+                    "period": row.period, "series": series, TARGET_COLUMN: pred,
+                    "orders": rolling["orders"].iloc[-1], "customers": rolling["customers"].iloc[-1], "units": rolling["units"].iloc[-1],
+                }])], ignore_index=True)
     return pd.DataFrame(rows)
 
 
@@ -266,20 +280,27 @@ def cv_metrics(predictions: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
     return pd.DataFrame([record]), fold_df
 
 
-def baseline_predictions(featured: pd.DataFrame, test_weeks: int = 12) -> pd.DataFrame:
+def baseline_predictions(featured: pd.DataFrame, test_weeks: int = 12, n_splits: int = 4, min_train: int = 30) -> pd.DataFrame:
+    """Rolling-origin evaluation of naive/seasonal-naive/moving-average baselines.
+
+    Uses the same expanding-window folds as the ML models so baseline metrics
+    are comparable on identical (period, series, fold) rows.
+    """
     rows = []
+    splitter = TimeSeriesSplit(n_splits=n_splits, test_size=test_weeks, gap=1)
     for _, group in featured.groupby("series", sort=False):
         group = group.sort_values("period").reset_index(drop=True)
-        test = group.tail(test_weeks)
-        train = group.iloc[:-test_weeks]
-        if train.empty:
-            continue
-        naive = train[TARGET_COLUMN].iloc[-1]
-        seasonal = train[TARGET_COLUMN].iloc[-52] if len(train) >= 52 else train[TARGET_COLUMN].mean()
-        ma4 = train[TARGET_COLUMN].tail(4).mean()
-        ma8 = train[TARGET_COLUMN].tail(8).mean()
-        for row in test.itertuples(index=False):
-            rows.append({"period": row.period, "series": row.series, "actual": row.y, "naive": naive, "seasonal_naive": seasonal, "moving_average_4": ma4, "moving_average_8": ma8})
+        for fold, (train_idx, test_idx) in enumerate(splitter.split(group)):
+            train, test = group.iloc[train_idx], group.iloc[test_idx]
+            if len(train) < min_train:
+                continue
+            naive = train[TARGET_COLUMN].iloc[-1]
+            seasonal = train[TARGET_COLUMN].iloc[-52] if len(train) >= 52 else train[TARGET_COLUMN].mean()
+            ma4 = train[TARGET_COLUMN].tail(4).mean()
+            ma8 = train[TARGET_COLUMN].tail(8).mean()
+            for row in test.itertuples(index=False):
+                rows.append({"period": row.period, "series": row.series, "fold": fold, "actual": row.y,
+                             "naive": naive, "seasonal_naive": seasonal, "moving_average_4": ma4, "moving_average_8": ma8})
     out = pd.DataFrame(rows)
     metrics = []
     for col in ["naive", "seasonal_naive", "moving_average_4", "moving_average_8"]:
@@ -312,7 +333,7 @@ def _feature_row(history: pd.DataFrame, future_period: pd.Timestamp) -> pd.Serie
     cal = add_calendar_features(pd.DataFrame({"period": [future_period]})).iloc[0]
     for col in ["week", "month", "week_of_year", "is_holiday_week", "is_christmas", "is_black_friday", "days_to_next_holiday"]:
         row[col] = cal[col]
-    return pd.Series(row)
+    return pd.Series(row, dtype="float64")
 
 
 def predict_future(bundle: dict, featured: pd.DataFrame, horizon_weeks: int = 12) -> pd.DataFrame:
@@ -326,7 +347,10 @@ def predict_future(bundle: dict, featured: pd.DataFrame, horizon_weeks: int = 12
     future_periods = pd.date_range(last_period + pd.Timedelta(weeks=1), periods=horizon_weeks, freq="W-SUN")
     records = []
 
-    def predict_members(members: dict, hist: pd.DataFrame, period: pd.Timestamp) -> tuple[float, float, float]:
+    interval_hw_by_series = bundle.get("interval_half_width_by_series") or {}
+    interval_hw_global = bundle.get("interval_half_width")
+
+    def predict_members(members: dict, hist: pd.DataFrame, period: pd.Timestamp, series: str) -> tuple[float, float, float]:
         feats = _feature_row(hist, period)
         preds = []
         for est in members.values():
@@ -334,6 +358,9 @@ def predict_future(bundle: dict, featured: pd.DataFrame, horizon_weeks: int = 12
                 preds.append(float(est.predict(feats.reindex(FEATURE_COLUMNS).to_frame().T)[0]))
         preds = [max(p, 0.0) for p in preds] or [0.0]
         point = float(np.mean(preds))
+        interval_hw = interval_hw_by_series.get(series, interval_hw_global)
+        if interval_hw is not None:
+            return point, point - interval_hw, point + interval_hw
         spread = float(np.std(preds)) if len(preds) > 1 else 0.0
         return point, point - 1.28 * spread, point + 1.28 * spread
 
@@ -357,7 +384,7 @@ def predict_future(bundle: dict, featured: pd.DataFrame, horizon_weeks: int = 12
             continue
         rolling = hist.copy()
         for period in future_periods:
-            yhat, lower, upper = predict_members(members, rolling, period)
+            yhat, lower, upper = predict_members(members, rolling, period, series)
             records.append({"period": period, "series": series, "yhat": yhat, "yhat_lower": lower, "yhat_upper": upper})
             new_row = {"period": period, "series": series, TARGET_COLUMN: yhat,
                        "orders": rolling["orders"].iloc[-1], "customers": rolling["customers"].iloc[-1], "units": rolling["units"].iloc[-1]}

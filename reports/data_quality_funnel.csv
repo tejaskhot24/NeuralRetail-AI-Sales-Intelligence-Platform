@@ -1,0 +1,7 @@
+step,rows
+raw_rows,1067371
+after_drop_missing_customer_id,824364
+after_drop_duplicates,821915
+after_remove_cancellations,803208
+after_remove_nonpositive_qty_price,803138
+final_cleaned,803138

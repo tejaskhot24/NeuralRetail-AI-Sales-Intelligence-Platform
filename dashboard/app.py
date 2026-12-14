@@ -637,6 +637,8 @@ def compute_month_over_month(cleaned_df: pd.DataFrame) -> dict:
 def compute_top_product_revenue(cleaned_df: pd.DataFrame) -> tuple[str, float]:
     grouped = cleaned_df.groupby("Description", as_index=False)["Revenue"].sum()
     grouped = grouped.sort_values("Revenue", ascending=False)
+    if grouped.empty:
+        return "—", 0.0
     top_row = grouped.iloc[0]
     return str(top_row["Description"]), float(top_row["Revenue"])
 
@@ -667,17 +669,31 @@ def render_executive_overview() -> None:
     render_header("Executive Overview", "High-level business snapshot", "📊")
 
     try:
-        summary = _load_overview_summary()
-        cleaned_df = load_cleaned_data()
+        cleaned_df = apply_filters(load_cleaned_data())
         monthly_sales = monthly_sales_frame(cleaned_df)
     except FileNotFoundError as exc:
         st.error(f"Missing processed data file: {exc}")
         return
 
-    mom = compute_month_over_month(cleaned_df)
+    if cleaned_df.empty:
+        st.warning("No transactions match the selected filters. Try widening the date range or resetting filters to 'All'.")
+        return
+
+    summary = {
+        "total_revenue": float(cleaned_df["Revenue"].sum()),
+        "total_customers": int(cleaned_df["CustomerID"].nunique()),
+        "churn_rate": churn_rate_from_cleaned(cleaned_df),
+        "total_orders": int(cleaned_df["InvoiceNo"].nunique()),
+        "avg_order_value": float(cleaned_df.groupby("InvoiceNo")["Revenue"].sum().mean()),
+        "low_stock_items": 0,
+    }
+    inv_path = PROJECT_ROOT / "data" / "processed" / "inventory_status.csv"
+    if inv_path.exists():
+        summary["low_stock_items"] = int((load_inventory_status()["StockStatus"] == "Low Stock").sum())
     top_name, top_revenue = compute_top_product_revenue(cleaned_df)
 
     # KPI Row - Compact
+    mom = compute_month_over_month(cleaned_df)
     col1, col2, col3, col4 = st.columns(4)
     with col1:
         rev_change = f"{mom['revenue_change_pct']:.1f}% vs last month" if mom["revenue_change_pct"] is not None else None
@@ -752,17 +768,41 @@ def render_executive_overview() -> None:
         unique_products = cleaned_df["StockCode"].nunique()
         st.markdown(render_metric_card(f"{unique_products:,}", "Unique Products", "🏷️"), unsafe_allow_html=True)
 
+    # Forecast & risk metric row
+    comp = _read_report_csv("forecast_model_comparison.csv")
+    if comp is not None and comp.empty:
+        comp = None
+    risk_df = _read_report_csv("inventory_risk_by_category.csv")
+    if risk_df is not None and risk_df.empty:
+        risk_df = None
+    m1, m2, m3 = st.columns(3)
+    with m1:
+        if comp is not None:
+            best = comp.sort_values("wape").iloc[0]
+            st.markdown(render_metric_card(f"{best['mape']:.1f}%", f"Best MAPE ({best['model']})", "🎯"), unsafe_allow_html=True)
+    with m2:
+        if comp is not None:
+            best = comp.sort_values("wape").iloc[0]
+            st.markdown(render_metric_card(f"{best['wape']:.1f}%", "Best WAPE (CV)", "📊"), unsafe_allow_html=True)
+    with m3:
+        if risk_df is not None:
+            st.markdown(render_metric_card(format_currency(float(risk_df['revenue_at_risk'].sum())), "Revenue at Risk (12w)", "🚨"), unsafe_allow_html=True)
+
 
 def render_sales_dashboard() -> None:
     render_header("Sales Dashboard", "Sales performance and product mix analysis", "📈")
 
     try:
-        cleaned_df = load_cleaned_data()
+        cleaned_df = apply_filters(load_cleaned_data())
         monthly_sales = monthly_sales_frame(cleaned_df)
         top_products = top_products_frame(cleaned_df)
         bottom_products = bottom_products_frame(cleaned_df)
     except FileNotFoundError as exc:
         st.error(f"Missing processed data file: {exc}")
+        return
+
+    if cleaned_df.empty:
+        st.warning("No transactions match the selected filters. Try widening the date range or resetting filters to 'All'.")
         return
 
     total_revenue = cleaned_df["Revenue"].sum()
@@ -982,7 +1022,8 @@ def render_demand_forecast() -> None:
     best_row = None
     if comparison_path.exists():
         comp = pd.read_csv(comparison_path)
-        best_row = comp.sort_values("wape").iloc[0]
+        if not comp.empty:
+            best_row = comp.sort_values("wape").iloc[0]
 
     last_actual = actuals["actual"].tail(horizon_weeks).mean() if len(actuals) else 0
     last_forecast = forecast_df["yhat"].mean()
@@ -1146,6 +1187,135 @@ def render_inventory_dashboard() -> None:
         st.markdown('</div>', unsafe_allow_html=True)
 
 
+def apply_filters(df: pd.DataFrame) -> pd.DataFrame:
+    """Apply the global sidebar filters to a transactions dataframe."""
+    filters = st.session_state.get("filters")
+    if not filters:
+        return df
+    out = df.copy()
+    out["InvoiceDate"] = pd.to_datetime(out["InvoiceDate"])
+    if filters.get("date_start") and filters.get("date_end"):
+        out = out[(out["InvoiceDate"].dt.date >= filters["date_start"]) & (out["InvoiceDate"].dt.date <= filters["date_end"])]
+    for key, col in [("country", "Country"), ("category", "Category"), ("customer_type", "CustomerType")]:
+        if filters.get(key):
+            out = out[out[col] == filters[key]]
+    return out
+
+
+def _read_report_csv(name: str) -> pd.DataFrame | None:
+    path = PROJECT_ROOT / "reports" / name
+    return pd.read_csv(path) if path.exists() else None
+
+
+def render_customer_analytics() -> None:
+    render_header("Customer Analytics", "RFM segments, lifetime value and cohort retention", "👥")
+
+    profiles = _read_report_csv("segment_profiles.csv")
+    if profiles is not None:
+        with st.container():
+            st.markdown('<div class="custom-card">🎯 RFM Segment Profiles</div>', unsafe_allow_html=True)
+            show = profiles[["Segment", "customers", "customer_share_pct", "revenue", "revenue_share_pct",
+                             "avg_order_value", "avg_recency", "avg_frequency", "recommended_action"]].copy()
+            show["customers"] = show["customers"].map(lambda v: f"{v:,}")
+            show["revenue"] = show["revenue"].map(lambda v: format_currency(v))
+            show["avg_order_value"] = show["avg_order_value"].map(lambda v: format_currency(v))
+            show["customer_share_pct"] = show["customer_share_pct"].map(lambda v: f"{v:.1f}%")
+            show["revenue_share_pct"] = show["revenue_share_pct"].map(lambda v: f"{v:.1f}%")
+            st.dataframe(show, width='stretch', hide_index=True)
+            st.markdown('</div>', unsafe_allow_html=True)
+
+        col1, col2 = st.columns(2)
+        with col1:
+            fig = px.pie(profiles, names="Segment", values="revenue", title="Revenue share by segment",
+                         color_discrete_sequence=px.colors.qualitative.Pastel)
+            fig.update_layout(template=get_chart_template(), height=380)
+            st.plotly_chart(fig, width='stretch')
+        with col2:
+            fig2 = px.bar(profiles.sort_values("customers"), x="customers", y="Segment", orientation="h",
+                          title="Customers by segment", color="customers",
+                          color_continuous_scale="Blues", template=get_chart_template())
+            fig2.update_layout(height=380, margin=dict(l=20, r=20, t=40, b=20))
+            st.plotly_chart(fig2, width='stretch')
+
+    clv_path = PROJECT_ROOT / "data" / "processed" / "customer_clv.csv"
+    retention_path = PROJECT_ROOT / "reports" / "cohort_retention.csv"
+    if clv_path.exists() and retention_path.exists():
+        clv = pd.read_csv(clv_path)
+        with st.container():
+            st.markdown('<div class="custom-card">💎 Customer Lifetime Value & Cohort Retention</div>', unsafe_allow_html=True)
+            c1, c2 = st.columns(2)
+            with c1:
+                st.metric("Median CLV", format_currency(clv["clv"].median()))
+                st.metric("Top-decile CLV", format_currency(clv["clv"].quantile(0.9)))
+                top_clv = clv.nlargest(10, "clv")[["CustomerID", "Segment", "clv", "orders", "revenue"]].copy()
+                top_clv["clv"] = top_clv["clv"].map(format_currency)
+                top_clv["revenue"] = top_clv["revenue"].map(format_currency)
+                st.dataframe(top_clv.rename(columns={"clv": "CLV", "orders": "Orders", "revenue": "Revenue"}), width='stretch', hide_index=True)
+            with c2:
+                retention = pd.read_csv(retention_path, index_col=0)
+                fig3 = px.imshow(retention.iloc[:18, :12], color_continuous_scale="YlGnBu",
+                                 labels=dict(x="Months since first purchase", y="Cohort", color="Retention %"),
+                                 aspect="auto", zmin=0, zmax=100)
+                fig3.update_layout(template=get_chart_template(), height=380, margin=dict(l=20, r=20, t=40, b=20))
+                st.plotly_chart(fig3, width='stretch')
+            st.markdown('</div>', unsafe_allow_html=True)
+    else:
+        st.info("Run `python src/customer_analytics.py` to generate segment and cohort artifacts.")
+
+
+def render_inventory_risk() -> None:
+    render_header("Inventory Risk", "Forecast demand vs stock cover by category", "⚠️")
+
+    risk = _read_report_csv("inventory_risk_by_category.csv")
+    summary_path = PROJECT_ROOT / "reports" / "inventory_risk_summary.md"
+    if risk is None:
+        st.info("Run `python src/inventory_risk.py` to generate inventory risk artifacts.")
+        return
+
+    total_at_risk = float(risk["revenue_at_risk"].sum())
+    high = int((risk["stockout_risk"] == "High").sum())
+    col1, col2, col3 = st.columns(3)
+    with col1:
+        st.markdown(create_kpi_card("Revenue at Risk", format_currency(total_at_risk), icon="🚨", variant="danger"), unsafe_allow_html=True)
+    with col2:
+        st.markdown(create_kpi_card("Stockout-risk Categories", str(high), icon="📦", variant="warning"), unsafe_allow_html=True)
+    with col3:
+        st.markdown(create_kpi_card("Overstock Categories", str(int(risk["overstock_risk"].sum())), icon="🧊", variant="info"), unsafe_allow_html=True)
+
+    with st.container():
+        st.markdown('<div class="custom-card">📊 Weeks of cover vs forecast demand</div>', unsafe_allow_html=True)
+        fig = px.bar(risk.sort_values("weeks_of_cover"), x="Category", y="weeks_of_cover",
+                     color="stockout_risk", color_discrete_map={"High": "#DC3545", "Medium": "#FFC107", "Low": "#28A745"},
+                     title="Weeks of inventory cover (stockout < 4w, medium < 8w)", template=get_chart_template(), height=380)
+        fig.add_hline(y=4, line_dash="dash", line_color="#DC3545", annotation_text="stockout threshold")
+        fig.update_layout(margin=dict(l=20, r=20, t=40, b=20), yaxis_title="Weeks of cover")
+        st.plotly_chart(fig, width='stretch')
+        st.markdown('</div>', unsafe_allow_html=True)
+
+    with st.container():
+        st.markdown('<div class="custom-card">🧾 Risk detail</div>', unsafe_allow_html=True)
+        show = risk.copy()
+        for c in ["stock_units", "forecast_weekly_units", "forecast_weekly_revenue", "revenue_at_risk"]:
+            show[c] = show[c].map(lambda v: f"{v:,.0f}")
+        show["avg_price"] = show["avg_price"].map(lambda v: f"{v:.2f}")
+        show["weeks_of_cover"] = show["weeks_of_cover"].map(lambda v: f"{v:.1f}")
+        st.dataframe(show, width='stretch', hide_index=True)
+        st.markdown('</div>', unsafe_allow_html=True)
+
+    if summary_path.exists():
+        with st.expander("Methodology notes"):
+            st.markdown(summary_path.read_text(encoding="utf-8"))
+
+
+def render_key_findings() -> None:
+    render_header("Key Findings", "Business insights from the data", "💡")
+    path = PROJECT_ROOT / "reports" / "key_findings.md"
+    if not path.exists():
+        st.info("Run `python src/business_insights.py` to generate findings.")
+        return
+    st.markdown(path.read_text(encoding="utf-8"))
+
+
 def render_reports_export() -> None:
     render_header("Reports & Export", "Download processed datasets and model artifacts", "📥")
 
@@ -1237,9 +1407,10 @@ def render_sidebar() -> str:
             menu_title=None,
             options=[
                 "Executive Overview", "Sales Dashboard", "Customer Dashboard",
-                "Demand Forecast Dashboard", "Inventory Dashboard", "Reports & Export",
+                "Demand Forecast Dashboard", "Customer Analytics", "Inventory Dashboard",
+                "Inventory Risk", "Key Findings", "Reports & Export",
             ],
-            icons=["house-fill", "graph-up-arrow", "people-fill", "cloud-sun", "box-seam-fill", "download"],
+            icons=["house-fill", "graph-up-arrow", "people-fill", "cloud-sun", "person-badge", "box-seam-fill", "exclamation-triangle", "lightbulb", "download"],
             menu_icon="cast",
             default_index=0,
             styles={
@@ -1267,6 +1438,35 @@ def render_sidebar() -> str:
                 },
             }
         )
+        st.markdown('</div>', unsafe_allow_html=True)
+
+        # Global filters
+        st.markdown('<div class="sidebar-nav-section">', unsafe_allow_html=True)
+        st.markdown('<div class="nav-label">Filters</div>', unsafe_allow_html=True)
+        try:
+            _fdf = load_cleaned_data()
+            f_dates = pd.to_datetime(_fdf["InvoiceDate"])
+            date_range = st.date_input(
+                "Date range",
+                value=(f_dates.min().date(), f_dates.max().date()),
+                min_value=f_dates.min().date(),
+                max_value=f_dates.max().date(),
+            )
+            countries = ["All"] + sorted(_fdf["Country"].dropna().unique().tolist())
+            categories = ["All"] + sorted(_fdf["Category"].dropna().unique().tolist())
+            cust_types = ["All"] + sorted(_fdf["CustomerType"].dropna().unique().tolist())
+            country = st.selectbox("Country", countries)
+            category = st.selectbox("Category", categories)
+            cust_type = st.selectbox("Customer type", cust_types)
+            st.session_state["filters"] = {
+                "date_start": date_range[0] if isinstance(date_range, tuple) else date_range,
+                "date_end": date_range[1] if isinstance(date_range, tuple) else date_range,
+                "country": None if country == "All" else country,
+                "category": None if category == "All" else category,
+                "customer_type": None if cust_type == "All" else cust_type,
+            }
+        except Exception:
+            st.session_state["filters"] = None
         st.markdown('</div>', unsafe_allow_html=True)
 
         # Theme Toggle
@@ -1432,8 +1632,14 @@ def main() -> None:
         render_customer_dashboard()
     elif page == "Demand Forecast Dashboard":
         render_demand_forecast()
+    elif page == "Customer Analytics":
+        render_customer_analytics()
     elif page == "Inventory Dashboard":
         render_inventory_dashboard()
+    elif page == "Inventory Risk":
+        render_inventory_risk()
+    elif page == "Key Findings":
+        render_key_findings()
     else:
         render_reports_export()
 

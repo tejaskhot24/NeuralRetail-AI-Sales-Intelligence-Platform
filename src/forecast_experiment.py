@@ -24,6 +24,7 @@ from sklearn.base import clone
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from data_prep import clean_data, load_data, save_processed
+from enrich_data import ENRICHED_PATH, enrich
 from forecasting import (
     FEATURE_COLUMNS,
     TARGET_COLUMN,
@@ -165,10 +166,20 @@ def shap_summary(model, X: pd.DataFrame, out_dir: Path) -> pd.DataFrame:
 
 def main() -> None:
     REPORTS_DIR.mkdir(parents=True, exist_ok=True)
-    raw_df = load_raw()
-    cleaned_df = clean_data(raw_df)
-    save_processed(cleaned_df)
-    print(f"Cleaned transactions: {len(cleaned_df):,}")
+    # Prefer the enriched cleaned table (has synthetic Category/Stock_Level
+    # columns). Rebuild it from raw only when missing or stale.
+    cleaned_path = BASE_DIR / "data" / "processed" / "cleaned_data.csv"
+    if cleaned_path.exists() and "Category" in pd.read_csv(cleaned_path, nrows=1).columns:
+        cleaned_df = pd.read_csv(cleaned_path)
+        print(f"Loaded enriched cleaned data: {cleaned_path} ({len(cleaned_df):,} rows)")
+    else:
+        if ENRICHED_PATH.exists():
+            enriched_df = pd.read_pickle(ENRICHED_PATH)
+        else:
+            enriched_df = enrich(load_raw())
+        cleaned_df = clean_data(enriched_df)
+        save_processed(cleaned_df)
+        print(f"Cleaned transactions: {len(cleaned_df):,}")
 
     featured = load_or_build_weekly(cleaned_df)
     print(f"Weekly series rows: {len(featured):,}; series: {featured['series'].nunique()}")
@@ -302,6 +313,14 @@ def main() -> None:
             model.fit(train_all)
             prophet_models[series] = model
         final_bundle["prophet_models"] = prophet_models
+    # Calibrated prediction intervals: per-series 80th-percentile absolute OOF
+    # residual as the half-width, targeting ~80% empirical coverage.
+    oof_err = best_oof.assign(abs_err=lambda d: (d["actual"] - d["prediction"]).abs())
+    final_bundle["interval_half_width_by_series"] = {
+        series: float(group["abs_err"].quantile(0.8))
+        for series, group in oof_err.groupby("series")
+    }
+
     with (BASE_DIR / "models" / "best_forecast_model.pkl").open("wb") as fh:
         pickle.dump(final_bundle, fh)
 

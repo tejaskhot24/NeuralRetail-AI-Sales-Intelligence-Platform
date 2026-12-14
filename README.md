@@ -277,57 +277,67 @@ http://localhost:8501
 
 # 📈 Demand Forecasting (Rigorous Evaluation)
 
-The demand forecasting pipeline was rebuilt for rigorous, leakage-free evaluation. The old setup forecast **daily total revenue with a single Prophet model and one 30-day holdout** (MAPE 26.34%, RMSE 31,207.96). The new setup forecasts **weekly revenue by product category** (9 series, 936 weekly observations) with rolling-origin cross-validation.
+The demand forecasting pipeline was rebuilt for rigorous, leakage-free evaluation. The old setup forecast **daily total revenue with a single Prophet model and one 30-day holdout** (MAPE 26.34%, RMSE 31,207.96). The new setup forecasts **weekly revenue by product category** (9 series, 936 weekly observations).
+
+> **Important correction:** an earlier iteration of this pipeline reported MAPE 16.38% / WAPE 14.56%. Those numbers were inflated by two leakage sources — lag features inside the test window were built from *actual* future values (batch prediction), and same-week `orders`/`customers`/`units` aggregates (unknowable at forecast time) were used as features. After switching to honest recursive multi-step evaluation and dropping unknowable features, the true metrics below are higher — but they are the numbers the model will actually deliver in production.
 
 ## Methodology
 
 - **Target:** weekly revenue per product category (totals roll up to business level)
-- **Validation:** expanding-window rolling-origin CV (`TimeSeriesSplit`, 3 folds × 12-week test windows, 1-week gap). Lag/rolling features are shifted (`shift(1)`) so no future information leaks into training.
-- **Metrics:** MAPE, WAPE, sMAPE, RMSE, MAE. WAPE is the primary ranking metric because MAPE explodes on near-zero actuals; RMSE is reported as secondary.
-- **Baselines:** naive, seasonal-naive (52-week), moving averages (4/8 weeks)
-- **Models:** Ridge, XGBoost, LightGBM, Random Forest, tuned variants via **Optuna** (15 trials), Prophet with UK holiday effects, and a top-3 ensemble
-- **Explainability:** SHAP on the best tree model; prediction intervals from ensemble member spread / Prophet intervals
-- **Artifacts:** `reports/forecast_model_comparison.csv`, `error_by_category.csv`, `error_by_month.csv`, `error_by_volume.csv`, `shap_feature_importance.csv`, `business_impact.csv`, `forecast_actual_vs_predicted.png`
+- **Validation:** expanding-window rolling-origin CV (`TimeSeriesSplit`, 4 folds × 12-week test windows, 1-week gap). Models are refit per fold and forecast **recursively** — each prediction feeds the next week's lag features, exactly as in production. Lag/rolling features are shifted (`shift(1)`); contemporaneous `orders`/`customers`/`units` are excluded.
+- **Metrics:** MAPE, WAPE, sMAPE, RMSE, MAE. WAPE is the primary ranking metric because MAPE explodes on near-zero actuals; RMSE is reported as secondary. All models and baselines are scored on identical (period, series, fold) rows.
+- **Baselines:** naive, seasonal-naive (52-week), moving averages (4/8 weeks) — evaluated on the same CV folds
+- **Models:** Ridge, XGBoost, LightGBM, Random Forest, tuned variants via **Optuna**, Prophet with UK holiday effects (single final-12-week holdout), and a top-3 ensemble
+- **Explainability:** SHAP on the best tree model; prediction intervals calibrated to ~80% coverage from per-series out-of-fold residual bands (empirical coverage: 75–79%)
+- **Artifacts:** `reports/forecast_model_comparison.csv`, `error_by_category.csv`, `error_by_month.csv`, `error_by_volume.csv`, `shap_feature_importance.csv`, `shap_top_drivers.csv`, `business_impact.csv`, `interval_coverage.csv`, `forecast_actual_vs_predicted.png`
 
-## Model comparison (pooled rolling-origin CV)
+## Model comparison (pooled rolling-origin CV, honest recursive forecast)
 
 | Model | MAPE | WAPE | sMAPE | RMSE |
 |-------|------|------|-------|------|
-| **ensemble_top3** | **16.38%** | **14.56%** | **15.44%** | 8,984 |
-| random_forest_tuned | 17.84% | 15.12% | 16.33% | 9,627 |
-| ridge | 21.35% | 15.31% | 24.18% | 8,461 |
-| random_forest | 18.48% | 15.53% | 16.58% | 9,652 |
-| xgboost | 22.83% | 18.88% | 19.46% | 10,490 |
-| lightgbm | 68.84% | 22.19% | 28.53% | 10,664 |
-| naive (baseline) | 25.52% | 26.16% | 31.28% | 19,452 |
-| prophet | 27.68% | 27.58% | 25.55% | 18,746 |
-| seasonal_naive | 32.50% | 41.88% | 42.03% | 23,660 |
+| **ensemble_top3** (RF_tuned + XGB_tuned + RF) | 50.36% | **25.51%** | 30.62% | 11,404 |
+| random_forest_tuned | 62.14% | 26.19% | 31.91% | 11,523 |
+| prophet* | 29.10% | 26.47% | 26.17% | 18,523 |
+| xgboost_tuned | 37.56% | 26.75% | 32.09% | 11,469 |
+| random_forest | 58.41% | 27.55% | 33.29% | 11,696 |
+| xgboost | 51.65% | 30.50% | 35.25% | 12,217 |
+| ridge | 44.72% | 33.29% | 43.24% | 12,489 |
+| lightgbm | 50.36% | 35.91% | 39.39% | 13,682 |
+| naive (baseline) | 64.89% | 39.92% | 54.94% | 14,183 |
+| seasonal_naive | 75.33% | 49.58% | 68.94% | 17,355 |
+| moving_average_4 | 93.50% | 48.33% | 51.03% | 16,831 |
+| moving_average_8 | 101.47% | 48.84% | 51.17% | 16,902 |
 
-Full table with per-fold mean ± std: `reports/forecast_model_comparison.csv`
+\* Prophet evaluated on the final 12-week holdout only (no CV); all other rows are pooled over 4 rolling-origin folds. Per-fold mean ± std in `reports/forecast_model_comparison.csv`.
+
+MAPE is high across *all* models (including baselines) because many category-weeks have near-zero actuals; **WAPE is the meaningful metric** and the ensemble's 25.5% WAPE is the best achieved.
 
 ## Before / after
 
-| | Before (daily total, Prophet) | After (weekly × category, ensemble) |
+| | Before (daily total, Prophet, 1 holdout) | After (weekly × category, ensemble, recursive CV) |
 |---|---|---|
-| MAPE | 26.34% | **16.38%** |
-| WAPE | — | **14.56%** |
-| Validation | single 30-day holdout | 3-fold rolling-origin CV |
-| Business impact | — | **$274.7k less absolute error** on matched OOF periods (**32.7% reduction** vs naive) |
+| Target granularity | daily total revenue | weekly revenue × 9 categories |
+| Validation | single 30-day holdout | 4-fold rolling-origin CV, recursive forecast |
+| Headline metric | MAPE 26.34%, RMSE 31,208 | **WAPE 25.51%** (MAPE 50.36% — see note above) |
+| vs naive baseline | — | **36.1% less absolute error** on identical CV periods (**£1.19M** less error over the evaluation window) |
+| vs Prophet | — | WAPE 25.51% vs 26.47%; RMSE 11.4k vs 18.5k |
+| Prediction intervals | Prophet intervals | calibrated ~80% coverage (empirical 75–79%) |
 
 ## Key findings
 
-1. **Aggregation beats complexity:** weekly category-level series cut error dramatically vs noisy daily totals — the ensemble beats every single model and all baselines.
-2. **Tree ensembles win:** Random Forest (Optuna-tuned) + Ridge + RF ensemble took top spot; Prophet was mid-pack, confirming tree models exploit lag/calendar features better on this data.
-3. **Error concentrates in low-volume series:** the "Seasonal" category hit 37.7% MAPE and low-volume weeks show ~23% MAPE vs ~13% for high-volume weeks — MAPE overstates error where actuals are small, which is why WAPE is the headline metric.
-4. **Top demand drivers (SHAP):** units sold, order count, and customer count dominate, followed by 52-week lag, week-over-week growth, and weeks-to-holiday — validating the lag + calendar feature design.
-5. **Residuals are roughly symmetric** but Stationery (WAPE 33%) and Storage (WAPE 22%) remain the weakest categories — candidates for series-specific models or promotions calendars.
+1. **Leakage-free evaluation changes the story.** The honest recursive WAPE (25.5%) is far above the earlier leaky estimate (14.6%) — a cautionary example of why validation protocol matters more than model choice.
+2. **Ensembling wins honestly:** the top-3 ensemble (tuned RF + tuned XGBoost + RF) beats every single model and all baselines on WAPE, with the lowest RMSE (11.4k vs Prophet's 18.5k).
+3. **Baselines are weak on rolling-origin CV:** naive WAPE is 39.9% across folds (vs 25.7% on the easy final holdout) — single-holdout evaluation flatters simple models.
+4. **Error concentrates in low-volume series:** "Seasonal" hits 213% MAPE / 33.7% WAPE; Stationery is the weakest by WAPE among high-volume categories (35.9%). WAPE, not MAPE, should drive decisions.
+5. **Top demand drivers (SHAP):** time of year (week-of-year, calendar month), long-run and 8-week average revenue, revenue volatility, and lag-2 — seasonality and persistence dominate; same-week order/customer counts were removed as unknowable at forecast time.
 
 ## Commands
 
 ```bash
-python src/forecast_experiment.py   # full pipeline: clean → features → CV → tune → artifacts → MLflow
-python -m pytest tests/ -q          # feature/metric unit tests
-uvicorn src.api:app --reload        # includes POST /forecast/weekly
+python src/enrich_data.py          # regenerate synthetic columns -> cleaned_data.csv (803,138 rows)
+python src/forecast_experiment.py  # full pipeline: features -> CV -> tune -> ensemble -> artifacts -> MLflow
+python -m pytest tests/ -q         # feature/metric unit tests
+uvicorn src.api:app --reload       # includes POST /forecast/weekly
 ```
 
 The FastAPI `POST /forecast` endpoint still serves the legacy daily Prophet model; `POST /forecast/weekly` serves the new ensemble (`models/best_forecast_model.pkl`).

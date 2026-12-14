@@ -69,3 +69,7 @@ logs/
 
 # MLflow local tracking DB
 mlflow.db
+
+# Large regenerable artifacts
+data/raw/*
+data/processed/*.pkl

@@ -1,0 +1,6 @@
+,0
+backtest_weeks,12
+points,108
+coverage_pct,75.0
+mean_interval_width,13069.555687193793
+nominal_level,~80% (per-series 80th-pct OOF residual band)

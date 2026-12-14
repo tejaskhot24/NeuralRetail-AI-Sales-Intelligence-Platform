@@ -1,0 +1,11 @@
+model,series,feature,mean_abs_shap,plain_language
+random_forest_tuned,Fashion,week_of_year,640.1187943296966,time of year
+random_forest_tuned,Fashion,week,574.8887868266354,week number
+random_forest_tuned,Fashion,expanding_mean,382.7591854192515,long-run average revenue
+random_forest_tuned,Fashion,rolling_mean_8,298.6259781819841,8-week average revenue
+random_forest_tuned,Fashion,rolling_std_4,259.8030722678948,recent revenue volatility
+random_forest_tuned,Fashion,month,250.54528946195444,calendar month
+random_forest_tuned,Fashion,rolling_mean_4,227.81344274821487,4-week average revenue
+random_forest_tuned,Fashion,lag_2,156.44227252297898,revenue two weeks ago
+random_forest_tuned,Fashion,days_to_next_holiday,104.30530939130276,proximity to holidays
+random_forest_tuned,Fashion,lag_4,103.35905354278364,revenue four weeks ago
