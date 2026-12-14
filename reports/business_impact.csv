@@ -1,0 +1,8 @@
+,0
+best_model,ensemble_top3
+holdout_actual_revenue,3210148.1319999998
+holdout_abs_error,565167.1470987437
+baseline_model,naive
+baseline_abs_error,839883.69
+error_reduction,274716.54290125624
+error_reduction_pct,32.708879357004335

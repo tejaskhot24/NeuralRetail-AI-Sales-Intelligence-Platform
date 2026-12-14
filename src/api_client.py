@@ -32,6 +32,13 @@ def fetch_forecast(horizon_days: int = 30, timeout: float = 10.0) -> pd.DataFram
     return pd.DataFrame(payload)
 
 
+def fetch_weekly_forecast(horizon_weeks: int = 12, timeout: float = 30.0) -> pd.DataFrame:
+    response = requests.post(_url("/forecast/weekly"), json={"horizon_weeks": horizon_weeks}, timeout=timeout)
+    response.raise_for_status()
+    payload = response.json()["forecast"]
+    return pd.DataFrame(payload)
+
+
 def fetch_churn_predictions(customers: list[dict], threshold: float = 0.5, timeout: float = 10.0) -> pd.DataFrame:
     response = requests.post(
         _url("/churn"),

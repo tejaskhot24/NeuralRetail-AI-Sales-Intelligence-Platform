@@ -11,6 +11,7 @@ import datetime
 import io
 import zipfile
 
+import numpy as np
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
@@ -22,7 +23,7 @@ SRC_DIR = PROJECT_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from api_client import api_is_available, fetch_churn_predictions, fetch_dashboard_summary, fetch_forecast, fetch_inventory_status  # noqa: E402
+from api_client import api_is_available, fetch_churn_predictions, fetch_dashboard_summary, fetch_forecast, fetch_inventory_status, fetch_weekly_forecast  # noqa: E402
 from core import (  # noqa: E402
     build_customer_rfm,
     bottom_products_frame,
@@ -38,6 +39,12 @@ from core import (  # noqa: E402
     top_product,
     top_products_frame,
 )
+
+try:
+    import pickle
+    from forecasting import aggregate_weekly, build_features, predict_future
+except Exception:  # pragma: no cover - forecasting deps optional for dashboard fallback
+    pickle = None
 
 # Page config
 st.set_page_config(
@@ -924,93 +931,133 @@ def render_customer_dashboard() -> None:
             st.markdown('</div>', unsafe_allow_html=True)
 
 
+@st.cache_data(show_spinner=False)
+def _weekly_actuals() -> pd.DataFrame:
+    cleaned_df = load_cleaned_data()
+    weekly = aggregate_weekly(cleaned_df, level="category")
+    total = weekly.groupby("period", as_index=False)["y"].sum().rename(columns={"y": "actual"})
+    return total.sort_values("period")
+
+
+@st.cache_data(show_spinner=False)
+def _weekly_featured() -> pd.DataFrame:
+    cleaned_df = load_cleaned_data()
+    weekly = aggregate_weekly(cleaned_df, level="category")
+    return build_features(weekly)
+
+
+def _local_weekly_forecast(horizon_weeks: int) -> pd.DataFrame | None:
+    bundle_path = PROJECT_ROOT / "models" / "best_forecast_model.pkl"
+    if pickle is None or not bundle_path.exists():
+        return None
+    with bundle_path.open("rb") as fh:
+        bundle = pickle.load(fh)
+    fc = predict_future(bundle, _weekly_featured(), horizon_weeks=horizon_weeks)
+    return fc.groupby("period", as_index=False)[["yhat", "yhat_lower", "yhat_upper"]].sum().sort_values("period")
+
+
 def render_demand_forecast() -> None:
-    render_header("Demand Forecast Dashboard", "Prophet forecast with uncertainty bounds", "🔮")
+    render_header("Demand Forecast Dashboard", "Weekly revenue forecast with uncertainty bounds", "🔮")
 
-    try:
-        cleaned_df = load_cleaned_data()
-    except FileNotFoundError as exc:
-        st.error(f"Missing processed data file: {exc}")
-        return
-
-    daily_demand = daily_demand_frame(cleaned_df)
+    horizon_weeks = st.selectbox("Forecast horizon", [4, 8, 12, 26, 52], index=2, format_func=lambda w: f"{w} weeks")
 
     forecast_df = None
+    model_name = "ensemble_top3"
     if api_is_available():
         try:
-            forecast_df = fetch_forecast(horizon_days=30)
+            payload = fetch_weekly_forecast(horizon_weeks=horizon_weeks)
+            forecast_df = payload
         except Exception:
             forecast_df = None
-
-    prophet_path = PROJECT_ROOT / "models" / "prophet_model.pkl"
-
     if forecast_df is None:
-        model = load_prophet_model()
-        future = model.make_future_dataframe(periods=30)
-        prediction_frame = model.predict(future).tail(30)
-        forecast_df = prediction_frame[["ds", "yhat", "yhat_lower", "yhat_upper"]].copy()
+        forecast_df = _local_weekly_forecast(horizon_weeks)
+    if forecast_df is None:
+        st.warning("Forecast artifact not available. Run `python src/forecast_experiment.py` first.")
+        return
 
-    forecast_df["ds"] = pd.to_datetime(forecast_df["ds"])
+    forecast_df["period"] = pd.to_datetime(forecast_df["period"] if "period" in forecast_df.columns else forecast_df["ds"])
+    actuals = _weekly_actuals()
 
-    last_actual = daily_demand["y"].iloc[-30:].mean()
+    comparison_path = PROJECT_ROOT / "reports" / "forecast_model_comparison.csv"
+    best_row = None
+    if comparison_path.exists():
+        comp = pd.read_csv(comparison_path)
+        best_row = comp.sort_values("wape").iloc[0]
+
+    last_actual = actuals["actual"].tail(horizon_weeks).mean() if len(actuals) else 0
     last_forecast = forecast_df["yhat"].mean()
-    accuracy_proxy = 1 - abs(last_actual - last_forecast) / last_actual if last_actual > 0 else 0
 
     col1, col2, col3, col4 = st.columns(4)
     with col1:
         st.markdown(create_kpi_card(
-            "Forecast Accuracy", f"{accuracy_proxy:.1%}", icon="🎯",
-            sub="Target: ≤10% MAPE", variant="success"
+            "Best Model", str(best_row["model"]) if best_row is not None else model_name, icon="🏆",
+            sub=f"WAPE {best_row['wape']:.1f}%" if best_row is not None else "", variant="success"
         ), unsafe_allow_html=True)
     with col2:
         st.markdown(create_kpi_card(
-            "30-Day Forecast", format_currency(last_forecast), icon="📈",
-            sub="Average Daily Revenue", variant="primary"
+            "MAPE", f"{best_row['mape']:.1f}%" if best_row is not None else "—", icon="🎯",
+            sub="Rolling-origin CV", variant="primary"
         ), unsafe_allow_html=True)
     with col3:
         st.markdown(create_kpi_card(
-            "Confidence Interval", "90%", icon="📊",
-            sub="Default interval width", variant="info"
+            "WAPE", f"{best_row['wape']:.1f}%" if best_row is not None else "—", icon="📊",
+            sub="Weighted abs. % error", variant="info"
         ), unsafe_allow_html=True)
     with col4:
         st.markdown(create_kpi_card(
-            "Model Status", "✅ Active", icon="🔄",
-            sub=f"Last trained: {model_last_trained(prophet_path)}", variant="secondary"
+            "Avg Weekly Forecast", format_currency(last_forecast), icon="📈",
+            sub=f"Actual avg: {format_currency(last_actual)}", variant="secondary"
         ), unsafe_allow_html=True)
 
     with st.container():
-        st.markdown('<div class="custom-card">📈 Forecast vs Actual with Confidence Intervals</div>', unsafe_allow_html=True)
-        # st.markdown('<div class="card-header"><div class="card-title">📈 Forecast vs Actual with Confidence Intervals</div></div>', unsafe_allow_html=True)
-
-        forecast_fig = go.Figure()
-        forecast_fig.add_trace(go.Scatter(
-            x=forecast_df["ds"], y=forecast_df["yhat_upper"],
-            line=dict(color="rgba(0,0,0,0)"), showlegend=False, hoverinfo="skip"
-        ))
-        forecast_fig.add_trace(go.Scatter(
-            x=forecast_df["ds"], y=forecast_df["yhat_lower"],
-            name="Confidence Interval", fill="tonexty",
-            fillcolor="rgba(0,123,255,0.12)", line=dict(color="rgba(0,0,0,0)")
-        ))
-        forecast_fig.add_trace(go.Scatter(
-            x=daily_demand["ds"], y=daily_demand["y"],
-            name="Actual Revenue", line=dict(color="#28A745", width=2.5)
-        ))
-        forecast_fig.add_trace(go.Scatter(
-            x=forecast_df["ds"], y=forecast_df["yhat"],
-            name="Forecast", line=dict(color="#007BFF", width=3, dash="dash")
-        ))
-        
+        st.markdown('<div class="custom-card">📈 Actual vs Forecast (weekly total revenue)</div>', unsafe_allow_html=True)
+        fig = go.Figure()
+        fig.add_trace(go.Scatter(x=forecast_df["period"], y=forecast_df["yhat_upper"], line=dict(color="rgba(0,0,0,0)"), showlegend=False, hoverinfo="skip"))
+        fig.add_trace(go.Scatter(x=forecast_df["period"], y=forecast_df["yhat_lower"], name="Interval", fill="tonexty", fillcolor="rgba(0,123,255,0.12)", line=dict(color="rgba(0,0,0,0)")))
+        fig.add_trace(go.Scatter(x=actuals["period"], y=actuals["actual"], name="Actual", line=dict(color="#28A745", width=2.5)))
+        fig.add_trace(go.Scatter(x=forecast_df["period"], y=forecast_df["yhat"], name="Forecast", line=dict(color="#007BFF", width=3, dash="dash")))
         template = get_chart_template()
         chart_colors = get_chart_colors()
-        forecast_fig.update_layout(
-            template=template, height=380, margin=dict(l=20, r=20, t=20, b=20),
-            hovermode="x unified",
-            xaxis=dict(gridcolor=chart_colors["grid_color"], showgrid=True),
-            yaxis=dict(gridcolor=chart_colors["grid_color"], showgrid=True, tickprefix="$"),
-            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1)
-        )
-        st.plotly_chart(forecast_fig, width='stretch')
+        fig.update_layout(template=template, height=380, margin=dict(l=20, r=20, t=20, b=20), hovermode="x unified",
+                          xaxis=dict(gridcolor=chart_colors["grid_color"], showgrid=True),
+                          yaxis=dict(gridcolor=chart_colors["grid_color"], showgrid=True, tickprefix="$"),
+                          legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1))
+        st.plotly_chart(fig, width='stretch')
+        st.markdown('</div>', unsafe_allow_html=True)
+
+    with st.container():
+        st.markdown('<div class="custom-card">📉 Forecast residuals (actual − predicted, in-sample OOF)</div>', unsafe_allow_html=True)
+        oof_path = PROJECT_ROOT / "reports" / "oof_ensemble_top3.csv"
+        if not oof_path.exists():
+            oof_path = PROJECT_ROOT / "reports" / "ensemble_oof_predictions.csv"
+        if oof_path.exists():
+            oof = pd.read_csv(oof_path, parse_dates=["period"])
+            oof_total = oof.groupby("period", as_index=False).agg(actual=("actual", "sum"), prediction=("prediction", "sum")).sort_values("period")
+            oof_total["residual"] = oof_total["actual"] - oof_total["prediction"]
+            rfig = px.bar(oof_total, x="period", y="residual", color=np.where(oof_total["residual"] >= 0, "Over-forecast", "Under-forecast"),
+                          color_discrete_map={"Over-forecast": "#DC3545", "Under-forecast": "#28A745"}, height=300)
+            rfig.update_layout(template=get_chart_template(), margin=dict(l=20, r=20, t=30, b=20), xaxis_title="", yaxis_title="Residual ($)", showlegend=False)
+            st.plotly_chart(rfig, width='stretch')
+        else:
+            st.info("Run `python src/forecast_experiment.py` to generate OOF residuals.")
+        st.markdown('</div>', unsafe_allow_html=True)
+
+    col_left, col_right = st.columns(2)
+    with col_left:
+        st.markdown('<div class="custom-card">🏆 Model comparison (rolling-origin CV)</div>', unsafe_allow_html=True)
+        if comparison_path.exists():
+            st.dataframe(comp, width='stretch', hide_index=True)
+        else:
+            st.info("No comparison table yet.")
+        st.markdown('</div>', unsafe_allow_html=True)
+    with col_right:
+        st.markdown('<div class="custom-card">🧩 Error by category</div>', unsafe_allow_html=True)
+        err_path = PROJECT_ROOT / "reports" / "error_by_category.csv"
+        if err_path.exists():
+            err = pd.read_csv(err_path)
+            st.dataframe(err, width='stretch', hide_index=True)
+        else:
+            st.info("No category diagnostics yet.")
         st.markdown('</div>', unsafe_allow_html=True)
 
 

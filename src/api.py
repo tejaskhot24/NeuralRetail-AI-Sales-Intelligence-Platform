@@ -18,6 +18,11 @@ from .core import (
 )
 from .db import engine, init_db
 
+try:
+    from .forecasting import aggregate_weekly, build_features, predict_future
+except ImportError:  # pragma: no cover
+    from forecasting import aggregate_weekly, build_features, predict_future
+
 
 BASE_DIR = Path(__file__).resolve().parents[1]
 PROCESSED_DIR = BASE_DIR / "data" / "processed"
@@ -35,6 +40,10 @@ router = APIRouter(tags=["NeuralRetail"])
 
 class ForecastRequest(BaseModel):
     horizon_days: int = Field(default=30, ge=1, le=365)
+
+
+class WeeklyForecastRequest(BaseModel):
+    horizon_weeks: int = Field(default=12, ge=1, le=104)
 
 
 class ForecastPoint(BaseModel):
@@ -170,6 +179,54 @@ def forecast(request: Annotated[ForecastRequest, Body(...)]) -> ForecastResponse
     return ForecastResponse(
         model="Prophet",
         horizon_days=request.horizon_days,
+        forecast=forecast_points,
+    )
+
+
+@lru_cache(maxsize=1)
+def _weekly_feature_frame() -> "pd.DataFrame":
+    cleaned_df = load_cleaned_data()
+    weekly = aggregate_weekly(cleaned_df, level="category")
+    return build_features(weekly)
+
+
+@lru_cache(maxsize=1)
+def _best_forecast_bundle():
+    bundle_path = MODELS_DIR / "best_forecast_model.pkl"
+    if not bundle_path.exists():
+        return None
+    import pickle
+    with bundle_path.open("rb") as fh:
+        return pickle.load(fh)
+
+
+@router.post("/forecast/weekly", response_model=ForecastResponse)
+def forecast_weekly(request: Annotated[WeeklyForecastRequest, Body(...)]) -> ForecastResponse:
+    bundle = _best_forecast_bundle()
+    if bundle is None:
+        raise HTTPException(status_code=503, detail="best_forecast_model.pkl not trained yet")
+
+    featured = _weekly_feature_frame()
+    forecast_df = predict_future(bundle, featured, horizon_weeks=request.horizon_weeks)
+    total = (
+        forecast_df.groupby("period", as_index=False)[["yhat", "yhat_lower", "yhat_upper"]]
+        .sum()
+        .sort_values("period")
+    )
+
+    forecast_points = [
+        ForecastPoint(
+            ds=row.period.isoformat(),
+            yhat=float(row.yhat),
+            yhat_lower=float(row.yhat_lower),
+            yhat_upper=float(row.yhat_upper),
+        )
+        for row in total.itertuples(index=False)
+    ]
+
+    return ForecastResponse(
+        model=str(bundle.get("model_name", "ensemble")),
+        horizon_days=request.horizon_weeks * 7,
         forecast=forecast_points,
     )
 

@@ -16,4 +16,7 @@ uvicorn[standard]
 SQLAlchemy
 psycopg2-binary
 requests
+optuna
+lightgbm
+pytest
 
